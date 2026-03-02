@@ -51,7 +51,7 @@ public sealed class Seeder
 
     public async Task<int> SeedAsync(string[] args, CancellationToken ct = default)
     {
-        var (year, month, dryRun) = ParseArgs(args);
+        var (year, month, dryRun, skipWeeks, weekStart) = ParseArgs(args);
 
         // connectivity check early
         _ = await _client.GetMeAsync(ct);
@@ -62,7 +62,7 @@ public sealed class Seeder
             ? await BuildTaskPathToIdAsync(ct)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        var planned = BuildPlan(year, month, taskPathToId);
+        var planned = BuildPlan(year, month, taskPathToId, skipWeeks, weekStart);
 
         if (planned.Count == 0)
         {
@@ -119,33 +119,103 @@ public sealed class Seeder
         return 0;
     }
 
-    private static (int year, int month, bool dryRun) ParseArgs(string[] args)
+    private static (int year, int month, bool dryRun, HashSet<int> skipWeeks, DayOfWeek weekStart) ParseArgs(string[] args)
     {
-        // super-simple parser: --year N --month N --dry-run
         int? year = null, month = null;
         bool dry = false;
+
+        var skipWeeks = new HashSet<int>();
+        var weekStart = DayOfWeek.Monday;
 
         for (var i = 0; i < args.Length; i++)
         {
             var a = args[i];
+
             if (a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)) { dry = true; continue; }
 
             if (a.Equals("--year", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
                 year = int.Parse(args[++i], CultureInfo.InvariantCulture);
+                continue;
+            }
 
             if (a.Equals("--month", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
                 month = int.Parse(args[++i], CultureInfo.InvariantCulture);
+                continue;
+            }
+
+            if (a.Equals("--skip-weeks", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                foreach (var w in ParseWeekList(args[++i]))
+                    skipWeeks.Add(w);
+                continue;
+            }
+
+            if (a.Equals("--week-start", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                weekStart = ParseDayOfWeek(args[++i]);
+                continue;
+            }
         }
 
         if (year is null || month is null)
-            throw new ArgumentException("Missing required args: --year YYYY --month M (1-12). Optional: --dry-run");
+            throw new ArgumentException("Missing required args: --year YYYY --month M (1-12). Optional: --dry-run --skip-weeks 2,3 --week-start Monday");
 
         if (month < 1 || month > 12) throw new ArgumentOutOfRangeException(nameof(month));
 
-        return (year.Value, month.Value, dry);
+        return (year.Value, month.Value, dry, skipWeeks, weekStart);
+    }
+    
+    private static IEnumerable<int> ParseWeekList(string text)
+    {
+        // accepts: "2,3" or "2-4" or "2,4-5"
+        foreach (var part in text.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var dash = part.IndexOf('-', StringComparison.Ordinal);
+            if (dash > 0)
+            {
+                var a = int.Parse(part[..dash], CultureInfo.InvariantCulture);
+                var b = int.Parse(part[(dash + 1)..], CultureInfo.InvariantCulture);
+                if (a <= 0 || b <= 0) throw new ArgumentOutOfRangeException(nameof(text), "Week numbers must be >= 1.");
+                if (b < a) (a, b) = (b, a);
+                for (var w = a; w <= b; w++) yield return w;
+            }
+            else
+            {
+                var w = int.Parse(part, CultureInfo.InvariantCulture);
+                if (w <= 0) throw new ArgumentOutOfRangeException(nameof(text), "Week numbers must be >= 1.");
+                yield return w;
+            }
+        }
     }
 
-    private List<PlannedEntry> BuildPlan(int year, int month, Dictionary<string, string> taskPathToId)
+    private static DayOfWeek ParseDayOfWeek(string text)
+    {
+        // supports "Mon", "Monday", etc.
+        if (Enum.TryParse<DayOfWeek>(text, ignoreCase: true, out var d))
+            return d;
+
+        // common short forms
+        return text.Trim().ToLowerInvariant() switch
+        {
+            "mon" => DayOfWeek.Monday,
+            "tue" => DayOfWeek.Tuesday,
+            "wed" => DayOfWeek.Wednesday,
+            "thu" => DayOfWeek.Thursday,
+            "fri" => DayOfWeek.Friday,
+            "sat" => DayOfWeek.Saturday,
+            "sun" => DayOfWeek.Sunday,
+            _ => throw new ArgumentException($"Invalid --week-start '{text}'. Use Monday..Sunday.")
+        };
+    }
+
+    private List<PlannedEntry> BuildPlan(
+        int year,
+        int month,
+        Dictionary<string, string> taskPathToId,
+        HashSet<int> skipWeeks,
+        DayOfWeek weekStart)
     {
         var first = new DateOnly(year, month, 1);
         var daysInMonth = DateTime.DaysInMonth(year, month);
@@ -155,6 +225,11 @@ public sealed class Seeder
         for (var d = 0; d < daysInMonth; d++)
         {
             var date = first.AddDays(d);
+            
+            var wom = GetWeekOfMonth(date, weekStart);
+            if (skipWeeks.Contains(wom))
+                continue;
+            
             var weekdayName = date.DayOfWeek.ToString();
 
             if (!_schedule.TryGetValue(weekdayName, out var items) || items.Count == 0)
@@ -295,6 +370,18 @@ public sealed class Seeder
                     $"Overlap on {weekdayName} ({date:yyyy-MM-dd}): {ordered[i - 1].Entry.From}-{ordered[i - 1].Entry.To} overlaps {ordered[i].Entry.From}-{ordered[i].Entry.To}");
             }
         }
+    }
+    
+    private static int GetWeekOfMonth(DateOnly date, DayOfWeek weekStart)
+    {
+        var first = new DateOnly(date.Year, date.Month, 1);
+
+        // Move back to the weekStart of the calendar row containing the 1st.
+        var diff = (7 + (int)first.DayOfWeek - (int)weekStart) % 7;
+        var firstWeekStart = first.AddDays(-diff);
+
+        // DateOnly.DayNumber is an absolute day index.
+        return ((date.DayNumber - firstWeekStart.DayNumber) / 7) + 1;
     }
 
     private sealed record PlannedEntry(
