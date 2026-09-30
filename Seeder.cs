@@ -1,20 +1,28 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 
 public sealed class Seeder
 {
+    // Seed keys of WorkItem slots look like "<yyyyMMdd>|wi|task=...|HH:mm-HH:mm".
+    private const string WorkItemSeedTag = "wi";
+    private static readonly Regex WorkItemDayKey = new($@"^(\d{{8}}){WorkItemSeedTag}task=", RegexOptions.IgnoreCase);
+
     private readonly TimeCampClient _client;
     private readonly TimeCampOptions _opt;
     private readonly Dictionary<string, List<ScheduleItem>> _schedule;
+    private readonly WorkItemTaskResolver _workItems;
 
     public Seeder(
         TimeCampClient client,
         IOptions<TimeCampOptions> opt,
-        IOptions<Dictionary<string, List<ScheduleItem>>> schedule)
+        IOptions<Dictionary<string, List<ScheduleItem>>> schedule,
+        WorkItemTaskResolver workItems)
     {
         _client = client;
         _opt = opt.Value;
         _schedule = schedule.Value;
+        _workItems = workItems;
     }
 
     public async Task<int> PrintTasksAsync(CancellationToken ct = default)
@@ -24,34 +32,17 @@ public sealed class Seeder
 
         var tasks = await _client.ListTasksAsync(ct);
 
-        // build path strings
-        var byId = tasks.ToDictionary(t => t.Id, t => t);
-        string PathOf(TaskInfo t)
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var parts = new List<string> { t.Name };
-            var cur = t;
+        var paths = TaskPaths.Build(tasks);
 
-            while (!string.IsNullOrWhiteSpace(cur.ParentId) && byId.TryGetValue(cur.ParentId!, out var p))
-            {
-                if (!seen.Add(p.Id)) break; // cycle guard
-                parts.Add(p.Name);
-                cur = p;
-            }
-
-            parts.Reverse();
-            return string.Join(" / ", parts);
-        }
-
-        foreach (var t in tasks.OrderBy(t => PathOf(t), StringComparer.OrdinalIgnoreCase))
-            Console.WriteLine($"{t.Id}\t{PathOf(t)}");
+        foreach (var t in tasks.OrderBy(t => paths[t.Id], StringComparer.OrdinalIgnoreCase))
+            Console.WriteLine($"{t.Id}\t{paths[t.Id]}");
 
         return 0;
     }
 
     public async Task<int> SeedAsync(string[] args, CancellationToken ct = default)
     {
-        var (year, month, dryRun, skipWeeks, weekStart) = ParseArgs(args);
+        var (year, month, dryRun, skipWeeks, skipDays, weekStart) = ParseArgs(args);
 
         // connectivity check early
         _ = await _client.GetMeAsync(ct);
@@ -62,11 +53,11 @@ public sealed class Seeder
             ? await BuildTaskPathToIdAsync(ct)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        var planned = BuildPlan(year, month, taskPathToId, skipWeeks, weekStart);
+        var planned = await BuildPlanAsync(year, month, taskPathToId, skipWeeks, skipDays, weekStart, ct);
 
         if (planned.Count == 0)
         {
-            Console.WriteLine("No planned entries for this month based on your weekday configuration.");
+            Console.WriteLine("No planned entries for this month based on your weekday configuration and skip options.");
             return 0;
         }
 
@@ -74,18 +65,31 @@ public sealed class Seeder
         var to = planned.Max(p => p.Date);
 
         var existing = await _client.ListTimeEntriesAsync(from, to, ct);
+        // TimeCamp strips '|' from descriptions, so keys are compared without it.
         var existingKeys = new HashSet<string>(
-            existing.SelectMany(e => ExtractSeedKeys(e.Note)),
+            existing.SelectMany(e => ExtractSeedKeys(e.Note)).Select(NormalizeSeedKey),
             StringComparer.OrdinalIgnoreCase);
 
-        var toCreate = planned.Where(p => !existingKeys.Contains(p.SeedKey)).ToList();
+        // WorkItem slots are seeded per day as a whole: how they split depends on which stories were active,
+        // which can change between runs, so their exact keys are not stable.
+        var seededWorkItemDays = existingKeys
+            .Select(k => WorkItemDayKey.Match(k))
+            .Where(m => m.Success)
+            .Select(m => m.Groups[1].Value)
+            .ToHashSet(StringComparer.Ordinal);
+
+        bool AlreadySeeded(PlannedEntry p) =>
+            existingKeys.Contains(NormalizeSeedKey(p.SeedKey)) ||
+            (p.IsWorkItemSlot && seededWorkItemDays.Contains($"{p.Date:yyyyMMdd}"));
+
+        var toCreate = planned.Where(p => !AlreadySeeded(p)).ToList();
         var toSkip = planned.Count - toCreate.Count;
 
         Console.WriteLine($"Planned: {planned.Count}, Skip(existing): {toSkip}, Create: {toCreate.Count}, Range: {from:yyyy-MM-dd}..{to:yyyy-MM-dd}");
 
         foreach (var p in planned.OrderBy(p => p.Date).ThenBy(p => p.From))
         {
-            var action = existingKeys.Contains(p.SeedKey) ? "SKIP" : (dryRun ? "DRY" : "CREATE");
+            var action = AlreadySeeded(p) ? "SKIP" : (dryRun ? "DRY" : "CREATE");
             Console.WriteLine($"{action}\t{p.Date:yyyy-MM-dd}\t{p.From}-{p.To}\tTask:{p.TaskId}\t{p.HumanNote}");
         }
 
@@ -119,12 +123,13 @@ public sealed class Seeder
         return 0;
     }
 
-    private static (int year, int month, bool dryRun, HashSet<int> skipWeeks, DayOfWeek weekStart) ParseArgs(string[] args)
+    private static (int year, int month, bool dryRun, HashSet<int> skipWeeks, HashSet<int> skipDays, DayOfWeek weekStart) ParseArgs(string[] args)
     {
         int? year = null, month = null;
         bool dry = false;
 
         var skipWeeks = new HashSet<int>();
+        var skipDays = new HashSet<int>();
         var weekStart = DayOfWeek.Monday;
 
         for (var i = 0; i < args.Length; i++)
@@ -152,6 +157,13 @@ public sealed class Seeder
                 continue;
             }
 
+            if (a.Equals("--skip-days", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                foreach (var d in ParseDayList(args[++i]))
+                    skipDays.Add(d);
+                continue;
+            }
+
             if (a.Equals("--week-start", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
                 weekStart = ParseDayOfWeek(args[++i]);
@@ -160,16 +172,29 @@ public sealed class Seeder
         }
 
         if (year is null || month is null)
-            throw new ArgumentException("Missing required args: --year YYYY --month M (1-12). Optional: --dry-run --skip-weeks 2,3 --week-start Monday");
+            throw new ArgumentException("Missing required args: --year YYYY --month M (1-12). Optional: --dry-run --skip-weeks 2,3 --skip-days 1,25 --week-start Monday");
 
         if (month < 1 || month > 12) throw new ArgumentOutOfRangeException(nameof(month));
 
-        return (year.Value, month.Value, dry, skipWeeks, weekStart);
+        ValidateSkipDays(skipDays, year.Value, month.Value);
+
+        return (year.Value, month.Value, dry, skipWeeks, skipDays, weekStart);
     }
     
     private static IEnumerable<int> ParseWeekList(string text)
     {
         // accepts: "2,3" or "2-4" or "2,4-5"
+        return ParsePositiveNumberList(text, "Week");
+    }
+
+    private static IEnumerable<int> ParseDayList(string text)
+    {
+        // accepts: "1,25" or "1-3" or "1,24-25"
+        return ParsePositiveNumberList(text, "Day");
+    }
+
+    private static IEnumerable<int> ParsePositiveNumberList(string text, string itemName)
+    {
         foreach (var part in text.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var dash = part.IndexOf('-', StringComparison.Ordinal);
@@ -177,15 +202,29 @@ public sealed class Seeder
             {
                 var a = int.Parse(part[..dash], CultureInfo.InvariantCulture);
                 var b = int.Parse(part[(dash + 1)..], CultureInfo.InvariantCulture);
-                if (a <= 0 || b <= 0) throw new ArgumentOutOfRangeException(nameof(text), "Week numbers must be >= 1.");
+                if (a <= 0 || b <= 0) throw new ArgumentOutOfRangeException(nameof(text), $"{itemName} numbers must be >= 1.");
                 if (b < a) (a, b) = (b, a);
                 for (var w = a; w <= b; w++) yield return w;
             }
             else
             {
                 var w = int.Parse(part, CultureInfo.InvariantCulture);
-                if (w <= 0) throw new ArgumentOutOfRangeException(nameof(text), "Week numbers must be >= 1.");
+                if (w <= 0) throw new ArgumentOutOfRangeException(nameof(text), $"{itemName} numbers must be >= 1.");
                 yield return w;
+            }
+        }
+    }
+
+    private static void ValidateSkipDays(IEnumerable<int> skipDays, int year, int month)
+    {
+        var daysInMonth = DateTime.DaysInMonth(year, month);
+        foreach (var day in skipDays)
+        {
+            if (day > daysInMonth)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(skipDays),
+                    $"Invalid --skip-days value {day} for {year:0000}-{month:00}. Month has {daysInMonth} days.");
             }
         }
     }
@@ -210,12 +249,14 @@ public sealed class Seeder
         };
     }
 
-    private List<PlannedEntry> BuildPlan(
+    private async Task<List<PlannedEntry>> BuildPlanAsync(
         int year,
         int month,
         Dictionary<string, string> taskPathToId,
         HashSet<int> skipWeeks,
-        DayOfWeek weekStart)
+        HashSet<int> skipDays,
+        DayOfWeek weekStart,
+        CancellationToken ct)
     {
         var first = new DateOnly(year, month, 1);
         var daysInMonth = DateTime.DaysInMonth(year, month);
@@ -225,41 +266,50 @@ public sealed class Seeder
         for (var d = 0; d < daysInMonth; d++)
         {
             var date = first.AddDays(d);
+
+            if (skipDays.Contains(date.Day))
+                continue;
             
             var wom = GetWeekOfMonth(date, weekStart);
             if (skipWeeks.Contains(wom))
                 continue;
             
             var weekdayName = date.DayOfWeek.ToString();
+            var lastWeekdayName = $"Last{weekdayName}";
+            var scheduleName = IsLastWeekdayOccurrenceInMonth(date) && _schedule.ContainsKey(lastWeekdayName)
+                ? lastWeekdayName
+                : weekdayName;
 
-            if (!_schedule.TryGetValue(weekdayName, out var items) || items.Count == 0)
+            if (!_schedule.TryGetValue(scheduleName, out var items) || items.Count == 0)
                 continue;
 
             var dayEntries = new List<PlannedEntry>(items.Count);
+            var workItemSlots = new List<Slot>();
 
             foreach (var item in items)
             {
-                var taskId = ResolveTaskId(item, taskPathToId);
-
                 // Parse once, use TimeSpan for logic.
                 var fromTs = ParseHHmm(item.From);
                 var toTs   = ParseHHmm(item.To);
 
                 if (toTs <= fromTs)
                     throw new InvalidOperationException(
-                        $"Invalid interval {item.From}-{item.To} on {weekdayName}. 'To' must be after 'From' (no midnight-crossing supported).");
+                        $"Invalid interval {item.From}-{item.To} in {scheduleName}. 'To' must be after 'From' (no midnight-crossing supported).");
 
-                var durationSeconds = (int)(toTs - fromTs).TotalSeconds;
+                if (item.IsWorkItemSlot)
+                {
+                    workItemSlots.Add(new Slot(fromTs, toTs, item));
+                    continue;
+                }
 
-                // Keep strings only for payload/keys/logs.
-                var from = fromTs.ToString(@"hh\:mm", CultureInfo.InvariantCulture);
-                var to   = toTs.ToString(@"hh\:mm", CultureInfo.InvariantCulture);
-
-                var seedKey = $"{date:yyyyMMdd}|task={taskId}|{from}-{to}";
+                var taskId = ResolveTaskId(item, taskPathToId);
                 var human = item.Note ?? item.Task ?? $"Task {taskId}";
 
-                dayEntries.Add(new PlannedEntry(date, from, to, taskId, durationSeconds, seedKey, human));
+                dayEntries.Add(CreateEntry(date, fromTs, toTs, taskId, human, isWorkItemSlot: false));
             }
+
+            if (workItemSlots.Count > 0)
+                dayEntries.AddRange(await PlanWorkItemSlotsAsync(date, scheduleName, workItemSlots, ct));
             
             var dups = dayEntries
                 .GroupBy(e => (e.From, e.To, e.TaskId))
@@ -270,10 +320,10 @@ public sealed class Seeder
             {
                 var dup = dups[0];
                 throw new InvalidOperationException(
-                    $"Duplicate entries on {weekdayName} ({date:yyyy-MM-dd}): {dup.Key.From}-{dup.Key.To} task={dup.Key.TaskId} appears {dup.Count()} times.");
+                    $"Duplicate entries in {scheduleName} ({date:yyyy-MM-dd}): {dup.Key.From}-{dup.Key.To} task={dup.Key.TaskId} appears {dup.Count()} times.");
             }
             
-            ValidateNoOverlaps(weekdayName, date, dayEntries);
+            ValidateNoOverlaps(scheduleName, date, dayEntries);
             result.AddRange(dayEntries);
         }
 
@@ -284,6 +334,73 @@ public sealed class Seeder
             // strict HH:mm
             return TimeSpan.ParseExact(s, @"hh\:mm", CultureInfo.InvariantCulture);
         }
+    }
+
+    private async Task<List<PlannedEntry>> PlanWorkItemSlotsAsync(
+        DateOnly date,
+        string scheduleName,
+        List<Slot> slots,
+        CancellationToken ct)
+    {
+        var active = await _workItems.GetActiveTasksAsync(date, ct);
+        var result = new List<PlannedEntry>();
+
+        if (active.Count == 0)
+        {
+            foreach (var slot in slots)
+            {
+                var fallback = slot.Item.FallbackTaskId?.Trim();
+                if (string.IsNullOrWhiteSpace(fallback))
+                {
+                    Console.WriteLine($"WARN\t{date:yyyy-MM-dd}\tNo active work items and no FallbackTaskId for {scheduleName} {slot.Item.From}-{slot.Item.To}; leaving it empty.");
+                    continue;
+                }
+
+                result.Add(CreateEntry(date, slot.From, slot.To, fallback, slot.Item.Note ?? $"Task {fallback}", isWorkItemSlot: true));
+            }
+
+            return result;
+        }
+
+        // Split the total slot time evenly across active stories (in ID order), filling slots chronologically.
+        var ordered = slots.OrderBy(s => s.From).ToList();
+        var totalMinutes = ordered.Sum(s => (int)(s.To - s.From).TotalMinutes);
+        var slotIndex = 0;
+        var cursor = ordered[0].From;
+
+        for (var i = 0; i < active.Count; i++)
+        {
+            var remaining = totalMinutes / active.Count + (i < totalMinutes % active.Count ? 1 : 0);
+
+            while (remaining > 0)
+            {
+                var slot = ordered[slotIndex];
+                var take = Math.Min(remaining, (int)(slot.To - cursor).TotalMinutes);
+                var end = cursor + TimeSpan.FromMinutes(take);
+
+                result.Add(CreateEntry(date, cursor, end, active[i].Task.Id, active[i].Task.Name, isWorkItemSlot: true));
+
+                remaining -= take;
+                cursor = end;
+                if (cursor == slot.To && ++slotIndex < ordered.Count)
+                    cursor = ordered[slotIndex].From;
+            }
+        }
+
+        return result;
+    }
+
+    private static PlannedEntry CreateEntry(DateOnly date, TimeSpan fromTs, TimeSpan toTs, string taskId, string humanNote, bool isWorkItemSlot)
+    {
+        // Keep strings only for payload/keys/logs.
+        var from = fromTs.ToString(@"hh\:mm", CultureInfo.InvariantCulture);
+        var to   = toTs.ToString(@"hh\:mm", CultureInfo.InvariantCulture);
+
+        var seedKey = isWorkItemSlot
+            ? $"{date:yyyyMMdd}|{WorkItemSeedTag}|task={taskId}|{from}-{to}"
+            : $"{date:yyyyMMdd}|task={taskId}|{from}-{to}";
+
+        return new PlannedEntry(date, from, to, taskId, (int)(toTs - fromTs).TotalSeconds, seedKey, humanNote, isWorkItemSlot);
     }
 
     private string ResolveTaskId(ScheduleItem item, Dictionary<string, string> taskPathToId)
@@ -306,35 +423,20 @@ public sealed class Seeder
     private async Task<Dictionary<string, string>> BuildTaskPathToIdAsync(CancellationToken ct)
     {
         var tasks = await _client.ListTasksAsync(ct);
-        var byId = tasks.ToDictionary(t => t.Id, t => t);
-
-        string PathOf(TaskInfo t)
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var parts = new List<string> { t.Name };
-            var cur = t;
-
-            while (!string.IsNullOrWhiteSpace(cur.ParentId) && byId.TryGetValue(cur.ParentId!, out var p))
-            {
-                if (!seen.Add(p.Id)) break;
-                parts.Add(p.Name);
-                cur = p;
-            }
-
-            parts.Reverse();
-            return string.Join(" / ", parts);
-        }
+        var paths = TaskPaths.Build(tasks);
 
         var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var t in tasks)
         {
-            var path = PathOf(t);
+            var path = paths[t.Id];
             // last write wins; if you have duplicates, that's exactly why this is brittle.
             dict[path] = t.Id;
         }
 
         return dict;
     }
+
+    private static string NormalizeSeedKey(string key) => key.Replace("|", "", StringComparison.Ordinal);
 
     private IEnumerable<string> ExtractSeedKeys(string? note)
     {
@@ -350,7 +452,7 @@ public sealed class Seeder
             yield return key;
     }
     
-    private static void ValidateNoOverlaps(string weekdayName, DateOnly date, IReadOnlyList<PlannedEntry> entries)
+    private static void ValidateNoOverlaps(string scheduleName, DateOnly date, IReadOnlyList<PlannedEntry> entries)
     {
         var ordered = entries
             .Select(e => new
@@ -367,7 +469,7 @@ public sealed class Seeder
             if (ordered[i].From < ordered[i - 1].To)
             {
                 throw new InvalidOperationException(
-                    $"Overlap on {weekdayName} ({date:yyyy-MM-dd}): {ordered[i - 1].Entry.From}-{ordered[i - 1].Entry.To} overlaps {ordered[i].Entry.From}-{ordered[i].Entry.To}");
+                    $"Overlap in {scheduleName} ({date:yyyy-MM-dd}): {ordered[i - 1].Entry.From}-{ordered[i - 1].Entry.To} overlaps {ordered[i].Entry.From}-{ordered[i].Entry.To}");
             }
         }
     }
@@ -384,6 +486,11 @@ public sealed class Seeder
         return ((date.DayNumber - firstWeekStart.DayNumber) / 7) + 1;
     }
 
+    private static bool IsLastWeekdayOccurrenceInMonth(DateOnly date)
+    {
+        return date.AddDays(7).Month != date.Month;
+    }
+
     private sealed record PlannedEntry(
         DateOnly Date,
         string From,
@@ -391,6 +498,9 @@ public sealed class Seeder
         string TaskId,
         int DurationSeconds,
         string SeedKey,
-        string HumanNote
+        string HumanNote,
+        bool IsWorkItemSlot
     );
+
+    private sealed record Slot(TimeSpan From, TimeSpan To, ScheduleItem Item);
 }

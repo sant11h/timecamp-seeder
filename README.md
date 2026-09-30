@@ -36,6 +36,12 @@ Create/edit `appsettings.json`:
     ],
     "Tuesday": [
       { "From": "08:00", "To": "09:00", "TaskId": "70681701", "Note": "Project / Dev" }
+    ],
+    "Friday": [
+      { "From": "08:00", "To": "13:00", "TaskId": "70681701", "Note": "Project / Dev" }
+    ],
+    "LastFriday": [
+      { "From": "07:00", "To": "13:00", "TaskId": "70681701", "Note": "Project / Dev" }
     ]
   }
 }
@@ -47,6 +53,53 @@ Create/edit `appsettings.json`:
 - Times must be **strict `HH:mm`** (24h clock).
 - Intervals must be **non-overlapping** per day (adjacent boundaries like `08:00-09:00` then `09:00-10:00` are allowed).
 - Midnight-crossing entries (e.g. `22:00` → `02:00`) are **not supported**.
+- To replace a weekday schedule only on its final occurrence in a month, add a `Last<Weekday>` key such as `LastFriday`. The override replaces the regular schedule for that date; it is not merged with it. `LastMonday` through `LastSunday` are also supported.
+
+---
+
+## Azure DevOps work items
+
+The business automation creates a TimeCamp task for each Azure DevOps user story, and the task name contains the story ID.
+A schedule slot can use those tasks instead of a fixed `TaskId`:
+
+```json
+{ "From": "10:00", "To": "13:00", "Source": "WorkItem", "FallbackTaskId": "70681701", "Note": "Project / Dev" }
+```
+
+For each date, the seeder:
+
+1. Runs a WIQL `ASOF` query to find the user stories **assigned to you** and in an `ActiveStates` state on that date, at `AsOfTime` local time. Dates in the future use the current state.
+2. Finds each story's TimeCamp task through its `external_task_id` (`ado-<project-guid>-<storyId>`). If a task has no external ID, it falls back to a name starting with `<storyId> - `.
+   Stories with no task, or whose task is outside `TimeCampTaskRoot`, are skipped with a `WARN`.
+   If the automation created duplicate tasks, archived ones are skipped and the lowest remaining ID is used.
+3. Splits the day's total `WorkItem` time evenly across those stories, in story ID order, filling the slots in order.
+   For example, with 08-09, 10-13 and 14-17 and two stories: story A gets 08:00-09:00 and 10:00-12:30, and story B gets 12:30-13:00 and 14:00-17:00.
+4. Falls back to `FallbackTaskId` (with `Note`) when no story was active that day.
+
+Slots that use a fixed `TaskId` (e.g. Agile PM) behave as before.
+
+### Configuration
+
+```json
+"AzureDevOps": {
+  "OrganizationUrl": "https://dev.azure.com/your-org",
+  "Project": "Your Project",
+  "Pat": "",
+  "WorkItemType": "User Story",
+  "ActiveStates": [ "Active" ],
+  "AsOfTime": "12:00",
+  "TimeCampTaskRoot": "ITsynch / Suite 3.0"
+}
+```
+
+The PAT needs the **Work Items (Read)** scope. Keep it out of `appsettings.json`:
+
+```bash
+dotnet user-secrets --project TimeCampSeederApp.csproj set "AzureDevOps:Pat" "<your PAT>"
+# or: export AzureDevOps__Pat=<your PAT>
+```
+
+The same works for `TimeCamp:Token`.
 
 ---
 
@@ -106,6 +159,13 @@ Seeds all matching weekdays for a specific month and year.
 
   Week-of-month is computed as the **calendar row** containing the 1st, with weeks starting on `--week-start` (default Monday).
 
+- `--skip-days <list>`
+  Skips seeding for the given **day-of-month numbers**.
+  Accepts comma-separated values and ranges:
+  - `1,25`
+  - `1-3`
+  - `1,24-25`
+
 - `--week-start <day>`  
   Controls how week boundaries are computed for `--skip-weeks`.  
   Values: `Monday`..`Sunday` (also accepts `Mon`, `Tue`, etc).  
@@ -139,6 +199,12 @@ dotnet run -- seed --year 2026 --month 2 --skip-weeks 2,3 --week-start Sunday
 dotnet run -- seed --year 2026 --month 2 --skip-weeks 2-3 --dry-run
 ```
 
+### 5) Seed May 2026 but skip Argentina festive days on May 1 and May 25
+
+```bash
+dotnet run -- seed --year 2026 --month 5 --skip-days 1,25 --dry-run
+```
+
 ---
 
 ## Idempotency behavior
@@ -151,11 +217,13 @@ When the app creates an entry, it appends a marker to the note:
 
 On subsequent runs, it lists existing entries for the month and **skips** any entry that already contains a matching seed key.
 
+`WorkItem` slots are handled **per day**. Their keys look like `<yyyyMMdd>|wi|...`. If any such entry exists for a date, none of that day's `WorkItem` entries are created again, even if the set of active stories changed since then.
+
 ### Implications
 
 - Editing the entry is safe **as long as you keep the seed marker in the note**.
 - If you delete the marker from the note, re-running will create a duplicate entry.
-- `--skip-weeks` only prevents new creation; it does **not** delete already seeded entries.
+- `--skip-weeks` and `--skip-days` only prevent new creation; they do **not** delete already seeded entries.
 
 ---
 

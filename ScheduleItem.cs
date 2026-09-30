@@ -10,4 +10,17 @@ public sealed class ScheduleItem
     public string? Task { get; set; }
 
     public string? Note { get; set; }
+
+    // "WorkItem": the slot is split across the Azure DevOps user stories active that day.
+    public string? Source { get; set; }
+
+    // Used for WorkItem slots when no active user story is found for the day.
+    public string? FallbackTaskId { get; set; }
+
+    public bool IsWorkItemSlot => Source switch
+    {
+        null or "" => false,
+        _ when Source.Equals("WorkItem", StringComparison.OrdinalIgnoreCase) => true,
+        _ => throw new InvalidOperationException($"Unknown schedule item Source '{Source}'. Supported: WorkItem.")
+    };
 }

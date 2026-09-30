@@ -1,1 +1,1 @@
-public sealed record TaskInfo(string Id, string Name, string? ParentId);
+public sealed record TaskInfo(string Id, string Name, string? ParentId, string? ExternalTaskId = null, bool Archived = false);

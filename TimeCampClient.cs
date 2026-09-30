@@ -36,7 +36,7 @@ public sealed class TimeCampClient
                 var name = GetString(obj, "name") ?? "(no name)";
                 var parentId = GetString(obj, "parent_id") ?? GetString(obj, "parentId");
 
-                tasks.Add(new TaskInfo(id, name, parentId));
+                tasks.Add(new TaskInfo(id, name, parentId, GetString(obj, "external_task_id"), GetString(obj, "archived") == "1"));
             }
         }
         else if (root.ValueKind == JsonValueKind.Array)
@@ -52,7 +52,7 @@ public sealed class TimeCampClient
 
                 var name = GetString(obj, "name") ?? "(no name)";
                 var parentId = GetString(obj, "parent_id") ?? GetString(obj, "parentId");
-                tasks.Add(new TaskInfo(id, name, parentId));
+                tasks.Add(new TaskInfo(id, name, parentId, GetString(obj, "external_task_id"), GetString(obj, "archived") == "1"));
             }
         }
 
@@ -73,7 +73,7 @@ public sealed class TimeCampClient
             foreach (var obj in root.EnumerateArray())
             {
                 var entryId = GetString(obj, "entry_id") ?? GetString(obj, "id");
-                var note = GetString(obj, "note");
+                var note = GetString(obj, "description") ?? GetString(obj, "note");
                 list.Add(new TimeEntryInfo(entryId, note, obj));
             }
         }
@@ -84,7 +84,7 @@ public sealed class TimeCampClient
             {
                 var obj = prop.Value;
                 var entryId = GetString(obj, "entry_id") ?? GetString(obj, "id") ?? prop.Name;
-                var note = GetString(obj, "note");
+                var note = GetString(obj, "description") ?? GetString(obj, "note");
                 list.Add(new TimeEntryInfo(entryId, note, obj));
             }
         }
