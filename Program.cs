@@ -46,6 +46,7 @@ builder.Services.AddHttpClient<AzureDevOpsClient>((sp, http) =>
     http.DefaultRequestHeaders.UserAgent.ParseAdd("TimeCampSeeder/1.0");
 });
 
+builder.Services.AddHttpClient<ArgentinaHolidayCalendar>();
 builder.Services.AddSingleton<WorkItemTaskResolver>();
 builder.Services.AddSingleton<Seeder>();
 

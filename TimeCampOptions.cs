@@ -2,6 +2,8 @@ public sealed class TimeCampOptions
 {
     public string BaseUrl { get; set; } = "https://www.timecamp.com/third_party/api";
     public string Token { get; set; } = "";
+    public bool SkipArgentinaImmovableHolidays { get; set; }
+    public DateOnly[] SkipDates { get; set; } = [];
 
     public string TasksEndpoint { get; set; } = "/tasks";
 

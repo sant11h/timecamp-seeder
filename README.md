@@ -26,6 +26,8 @@ Create/edit `appsettings.json`:
     "Token": "PUT_YOUR_TOKEN_HERE",
     "TasksEndpoint": "tasks",
     "TimeEntriesEndpoint": "entries",
+    "SkipArgentinaImmovableHolidays": true,
+    "SkipDates": [],
     "SeedNotePrefix": "[tc-seed]"
   },
 
@@ -57,6 +59,18 @@ Create/edit `appsettings.json`:
 
 ---
 
+## Argentina national holidays
+
+The supplied configuration enables `TimeCamp:SkipArgentinaImmovableHolidays`. Each `seed` run reads the [official Argentine calendar](https://www.argentina.gob.ar/feriados) for the requested year and prints a `HOLIDAY` line for each excluded date in the month. This also works with `--dry-run`.
+
+Only national dates marked **inamovible** are skipped, including both days of Carnaval and Viernes Santo. Trasladables, tourist bridge days, local holidays and días no laborables follow the normal schedule. A date with multiple classifications is skipped if any national entry is inamovible.
+
+The filter applies to every slot, including Azure DevOps work items and last-weekday overrides. You can still use `--skip-days` and `--skip-weeks` for additional time off. Existing TimeCamp entries stay untouched. Set the option to `false` or omit it to disable the calendar lookup.
+
+If the government returns HTTP 404 for a year from 2018 onward, the seeder warns and calculates the recurring holidays under [Ley 27.399, article 1](https://www.argentina.gob.ar/normativa/nacional/ley-27399-281835/texto). This fallback can miss one-off holidays. Use `--skip-days` for any such dates. Other download errors stop the run before it creates entries.
+
+---
+
 ## Azure DevOps work items
 
 The business automation creates a TimeCamp task for each Azure DevOps user story, and the task name contains the story ID.
@@ -66,15 +80,18 @@ A schedule slot can use those tasks instead of a fixed `TaskId`:
 { "From": "10:00", "To": "13:00", "Source": "WorkItem", "FallbackTaskId": "70681701", "Note": "Project / Dev" }
 ```
 
-For each date, the seeder:
+The seeder reads each story's history from Azure DevOps and, for every moment of a `WorkItem` slot, picks the story you were working on:
 
-1. Runs a WIQL `ASOF` query to find the user stories **assigned to you** and in an `ActiveStates` state on that date, at `AsOfTime` local time. Dates in the future use the current state.
-2. Finds each story's TimeCamp task through its `external_task_id` (`ado-<project-guid>-<storyId>`). If a task has no external ID, it falls back to a name starting with `<storyId> - `.
-   Stories with no task, or whose task is outside `TimeCampTaskRoot`, are skipped with a `WARN`.
-   If the automation created duplicate tasks, archived ones are skipped and the lowest remaining ID is used.
-3. Splits the day's total `WorkItem` time evenly across those stories, in story ID order, filling the slots in order.
-   For example, with 08-09, 10-13 and 14-17 and two stories: story A gets 08:00-09:00 and 10:00-12:30, and story B gets 12:30-13:00 and 14:00-17:00.
-4. Falls back to `FallbackTaskId` (with `Note`) when no story was active that day.
+1. A story counts as active while it is **assigned to you** and in an `ActiveStates` state. The exact times of those changes are used, rounded to 15 minutes.
+2. The story being worked on is the **most recently activated** one that is still active.
+3. When that story is resolved or closed, the seeder goes back to the previous story that is still active, but only if it was activated less than `StaleAfterDays` days ago.
+   Stories that stay active for a long time while you work on other things (for example, waiting for a PR to merge) therefore drop out.
+4. If no story qualifies, the last story worked on is extended, for at most `StaleAfterDays` days. After that, `FallbackTaskId` (with `Note`) is used.
+5. Dates in the future use the current state.
+
+Each story's TimeCamp task is found through its `external_task_id` (`ado-<project-guid>-<storyId>`). If a task has no external ID, the seeder falls back to a name starting with `<storyId> - `.
+Recently activated stories with no task, or whose task is outside `TimeCampTaskRoot`, are skipped with a `WARN`.
+If the automation created duplicate tasks, archived ones are skipped and the lowest remaining ID is used.
 
 Slots that use a fixed `TaskId` (e.g. Agile PM) behave as before.
 
@@ -87,7 +104,7 @@ Slots that use a fixed `TaskId` (e.g. Agile PM) behave as before.
   "Pat": "",
   "WorkItemType": "User Story",
   "ActiveStates": [ "Active" ],
-  "AsOfTime": "12:00",
+  "StaleAfterDays": 7,
   "TimeCampTaskRoot": "ITsynch / Suite 3.0"
 }
 ```
@@ -108,7 +125,7 @@ The same works for `TimeCamp:Token`.
 The CLI supports two commands:
 
 - `tasks` — list tasks (IDs + full paths)
-- `seed`  — seed a month based on weekday configuration
+- `seed`  — seed a month or the previous week based on weekday configuration
 
 When running via `dotnet run`, pass arguments after `--`.
 
@@ -137,12 +154,11 @@ Example:
 
 ### `seed`
 
-Seeds all matching weekdays for a specific month and year.
+Choose a calendar month with `--year YYYY --month M`, or use `--previous-week` for the last completed calendar week in local time. The latter defaults to Monday through Sunday and works across month and year boundaries. Use `--week-start` to change the first weekday.
 
-**Required arguments**
-
-- `--year <YYYY>`
-- `--month <1-12>`
+```bash
+dotnet run -- seed --previous-week --dry-run
+```
 
 **Optional arguments**
 
@@ -150,7 +166,7 @@ Seeds all matching weekdays for a specific month and year.
   Prints what would be created, but does not POST entries.  
   (Still reads existing entries to compute idempotency / skip count.)
 
-- `--skip-weeks <list>`  
+- `--skip-weeks <list>` (monthly runs only)
   Skips seeding for the given **week-of-month indices**.  
   Accepts comma-separated values and ranges:
   - `2,3`
@@ -159,7 +175,7 @@ Seeds all matching weekdays for a specific month and year.
 
   Week-of-month is computed as the **calendar row** containing the 1st, with weeks starting on `--week-start` (default Monday).
 
-- `--skip-days <list>`
+- `--skip-days <list>` (monthly runs only)
   Skips seeding for the given **day-of-month numbers**.
   Accepts comma-separated values and ranges:
   - `1,25`
@@ -170,6 +186,51 @@ Seeds all matching weekdays for a specific month and year.
   Controls how week boundaries are computed for `--skip-weeks`.  
   Values: `Monday`..`Sunday` (also accepts `Mon`, `Tue`, etc).  
   Default: `Monday`.
+
+---
+
+## Schedule weekly runs on Linux
+
+The systemd user timer runs every Monday at 09:00 in Buenos Aires. It processes completed weeks from Monday through Sunday, applies the configured holiday filter, and skips entries already marked by the seeder.
+
+For vacations or other days off, set `SkipDates` in the `TimeCamp` section of `appsettings.json`, for example `"SkipDates": ["2026-12-21", "2026-12-22"]`. This applies to scheduled and manual runs. Pausing the timer only delays processing. Manual exclusions from earlier monthly commands do not carry over.
+
+From the repository root, choose one installation mode.
+
+```bash
+./scripts/install-weekly-timer.sh         # Schedule previews only
+./scripts/install-weekly-timer.sh --live  # Schedule actual TimeCamp writes
+```
+
+The installer publishes a Release build and enables the timer for your user. Rerun it in the desired mode after code changes. The service reads the repository's current `appsettings.json` and your .NET user secrets each time. Keep the checkout in place.
+
+If the computer is asleep, the timer runs after resume. If it is off, the timer runs when your systemd user session starts again, normally at login. The computer needs network access. Failed runs retry every 15 minutes, up to four starts in two hours. Any remaining weeks stay pending for the next run.
+
+Live mode starts with the week due at the next scheduled Monday. It saves the next Monday to process in `${XDG_STATE_HOME:-$HOME/.local/state}/timecamp-seeder/next-week` after each successful week. If several Mondays pass, one invocation catches up on all pending completed weeks in order, using your current configuration. Reinstalling preserves this date. Preview mode shows the most recent completed week and leaves the saved date unchanged.
+
+To preview the entire pending range from the repository root, run
+
+```bash
+TZ=America/Argentina/Buenos_Aires dotnet run -- seed --previous-week --dry-run \
+  --catch-up-file "${XDG_STATE_HOME:-$HOME/.local/state}/timecamp-seeder/next-week"
+```
+
+Use these commands to check the schedule, read logs, pause, or resume.
+
+```bash
+systemctl --user list-timers timecamp-seeder.timer
+journalctl --user -u timecamp-seeder.service -n 50
+systemctl --user disable --now timecamp-seeder.timer
+systemctl --user enable --now timecamp-seeder.timer
+```
+
+To change the time, run `systemctl --user edit timecamp-seeder.timer`. Clear the existing schedule before adding the replacement, then run `systemctl --user restart timecamp-seeder.timer`. For example, this runs at 10:30 on Mondays.
+
+```ini
+[Timer]
+OnCalendar=
+OnCalendar=Mon *-*-* 10:30:00 America/Argentina/Buenos_Aires
+```
 
 ---
 
@@ -199,10 +260,12 @@ dotnet run -- seed --year 2026 --month 2 --skip-weeks 2,3 --week-start Sunday
 dotnet run -- seed --year 2026 --month 2 --skip-weeks 2-3 --dry-run
 ```
 
-### 5) Seed May 2026 but skip Argentina festive days on May 1 and May 25
+### 5) Preview December 2026 with automatic holiday skips
+
+With the supplied configuration, December 8 and 25 are skipped. December 7 is a tourist bridge day and keeps its usual Monday schedule.
 
 ```bash
-dotnet run -- seed --year 2026 --month 5 --skip-days 1,25 --dry-run
+dotnet run -- seed --year 2026 --month 12 --dry-run
 ```
 
 ---
@@ -217,7 +280,7 @@ When the app creates an entry, it appends a marker to the note:
 
 On subsequent runs, it lists existing entries for the month and **skips** any entry that already contains a matching seed key.
 
-`WorkItem` slots are handled **per day**. Their keys look like `<yyyyMMdd>|wi|...`. If any such entry exists for a date, none of that day's `WorkItem` entries are created again, even if the set of active stories changed since then.
+`WorkItem` slots are handled **per day**. Their keys look like `<yyyyMMdd>|wi|...`. If any such entry exists for a date, none of that day's `WorkItem` entries are created again, even if the stories' history changed since then.
 
 ### Implications
 

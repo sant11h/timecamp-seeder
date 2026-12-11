@@ -11,10 +11,10 @@ public sealed class ScheduleItem
 
     public string? Note { get; set; }
 
-    // "WorkItem": the slot is split across the Azure DevOps user stories active that day.
+    // "WorkItem": the slot goes to the Azure DevOps user story being worked on at that time.
     public string? Source { get; set; }
 
-    // Used for WorkItem slots when no active user story is found for the day.
+    // Used for WorkItem slots when no user story applies at that time.
     public string? FallbackTaskId { get; set; }
 
     public bool IsWorkItemSlot => Source switch

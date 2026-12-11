@@ -12,17 +12,23 @@ public sealed class Seeder
     private readonly TimeCampOptions _opt;
     private readonly Dictionary<string, List<ScheduleItem>> _schedule;
     private readonly WorkItemTaskResolver _workItems;
+    private readonly ArgentinaHolidayCalendar _holidays;
+    private readonly TimeProvider _clock;
 
     public Seeder(
         TimeCampClient client,
         IOptions<TimeCampOptions> opt,
         IOptions<Dictionary<string, List<ScheduleItem>>> schedule,
-        WorkItemTaskResolver workItems)
+        WorkItemTaskResolver workItems,
+        ArgentinaHolidayCalendar holidays,
+        TimeProvider? clock = null)
     {
         _client = client;
         _opt = opt.Value;
         _schedule = schedule.Value;
         _workItems = workItems;
+        _holidays = holidays;
+        _clock = clock ?? TimeProvider.System;
     }
 
     public async Task<int> PrintTasksAsync(CancellationToken ct = default)
@@ -42,7 +48,53 @@ public sealed class Seeder
 
     public async Task<int> SeedAsync(string[] args, CancellationToken ct = default)
     {
-        var (year, month, dryRun, skipWeeks, skipDays, weekStart) = ParseArgs(args);
+        var (first, last, dryRun, skipWeeks, skipDays, weekStart, catchUpFile) = ParseArgs(args);
+        if (catchUpFile is null)
+            return await SeedRangeAsync(first, last, dryRun, skipWeeks, skipDays, weekStart, ct);
+
+        // A persistent systemd timer fires only once after missing multiple Mondays.
+        var saved = await File.ReadAllTextAsync(catchUpFile, ct);
+        var next = DateOnly.ParseExact(saved.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture);
+        if (next.DayOfWeek != weekStart)
+            throw new InvalidDataException($"Expected a {weekStart} in {catchUpFile}.");
+
+        while (next <= first)
+        {
+            var result = await SeedRangeAsync(next, next.AddDays(6), dryRun, skipWeeks, skipDays, weekStart, ct);
+            if (result != 0) return result;
+
+            next = next.AddDays(7);
+            if (dryRun) continue;
+
+            // Replace only after the whole week succeeds. An interrupted run retries that week.
+            var temp = catchUpFile + ".tmp";
+            await File.WriteAllTextAsync(temp, next.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "\n", ct);
+            File.Move(temp, catchUpFile, overwrite: true);
+        }
+
+        Console.WriteLine($"{(dryRun ? "Preview through" : "Caught up through")} {last:yyyy-MM-dd}.");
+        return 0;
+    }
+
+    private async Task<int> SeedRangeAsync(DateOnly first, DateOnly last, bool dryRun,
+        HashSet<int> skipWeeks, HashSet<int> skipDays, DayOfWeek weekStart, CancellationToken ct)
+    {
+        Console.WriteLine($"Seeding {first:yyyy-MM-dd} through {last:yyyy-MM-dd}{(dryRun ? " (dry run)" : "")}");
+
+        var excludedDates = new HashSet<DateOnly>(_opt.SkipDates);
+        if (_opt.SkipArgentinaImmovableHolidays)
+        {
+            for (var year = first.Year; year <= last.Year; year++)
+            {
+                var holidays = await _holidays.GetImmovableAsync(year, ct);
+                foreach (var (date, name) in holidays.OrderBy(h => h.Key))
+                {
+                    if (date < first || date > last) continue;
+                    excludedDates.Add(date);
+                    Console.WriteLine($"HOLIDAY\t{date:yyyy-MM-dd}\tFeriado inamovible: {name}");
+                }
+            }
+        }
 
         // connectivity check early
         _ = await _client.GetMeAsync(ct);
@@ -53,11 +105,11 @@ public sealed class Seeder
             ? await BuildTaskPathToIdAsync(ct)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        var planned = await BuildPlanAsync(year, month, taskPathToId, skipWeeks, skipDays, weekStart, ct);
+        var planned = await BuildPlanAsync(first, last, taskPathToId, skipWeeks, skipDays, excludedDates, weekStart, ct);
 
         if (planned.Count == 0)
         {
-            Console.WriteLine("No planned entries for this month based on your weekday configuration and skip options.");
+            Console.WriteLine("No planned entries for this date range based on your weekday configuration and skip options.");
             return 0;
         }
 
@@ -123,10 +175,12 @@ public sealed class Seeder
         return 0;
     }
 
-    private static (int year, int month, bool dryRun, HashSet<int> skipWeeks, HashSet<int> skipDays, DayOfWeek weekStart) ParseArgs(string[] args)
+    private (DateOnly first, DateOnly last, bool dryRun, HashSet<int> skipWeeks, HashSet<int> skipDays, DayOfWeek weekStart, string? catchUpFile) ParseArgs(string[] args)
     {
         int? year = null, month = null;
         bool dry = false;
+        bool previousWeek = false;
+        string? catchUpFile = null;
 
         var skipWeeks = new HashSet<int>();
         var skipDays = new HashSet<int>();
@@ -137,6 +191,15 @@ public sealed class Seeder
             var a = args[i];
 
             if (a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)) { dry = true; continue; }
+            if (a.Equals("--previous-week", StringComparison.OrdinalIgnoreCase)) { previousWeek = true; continue; }
+
+            if (a.Equals("--catch-up-file", StringComparison.OrdinalIgnoreCase))
+            {
+                if (++i >= args.Length || args[i].StartsWith("--", StringComparison.Ordinal))
+                    throw new ArgumentException("--catch-up-file requires a path.");
+                catchUpFile = args[i];
+                continue;
+            }
 
             if (a.Equals("--year", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
@@ -171,14 +234,30 @@ public sealed class Seeder
             }
         }
 
+        if (previousWeek)
+        {
+            if (year.HasValue || month.HasValue || skipDays.Count > 0 || skipWeeks.Count > 0)
+                throw new ArgumentException("--previous-week cannot be combined with monthly date or skip arguments.");
+
+            var today = DateOnly.FromDateTime(_clock.GetLocalNow().DateTime);
+            var daysSinceWeekStart = (7 + (int)today.DayOfWeek - (int)weekStart) % 7;
+            var start = today.AddDays(-daysSinceWeekStart - 7);
+            return (start, start.AddDays(6), dry, skipWeeks, skipDays, weekStart, catchUpFile);
+        }
+
+        if (catchUpFile is not null)
+            throw new ArgumentException("--catch-up-file requires --previous-week.");
+
         if (year is null || month is null)
-            throw new ArgumentException("Missing required args: --year YYYY --month M (1-12). Optional: --dry-run --skip-weeks 2,3 --skip-days 1,25 --week-start Monday");
+            throw new ArgumentException("Use --previous-week or --year YYYY --month M (1-12).");
 
         if (month < 1 || month > 12) throw new ArgumentOutOfRangeException(nameof(month));
 
         ValidateSkipDays(skipDays, year.Value, month.Value);
 
-        return (year.Value, month.Value, dry, skipWeeks, skipDays, weekStart);
+        var first = new DateOnly(year.Value, month.Value, 1);
+        var last = new DateOnly(year.Value, month.Value, DateTime.DaysInMonth(year.Value, month.Value));
+        return (first, last, dry, skipWeeks, skipDays, weekStart, null);
     }
     
     private static IEnumerable<int> ParseWeekList(string text)
@@ -250,24 +329,20 @@ public sealed class Seeder
     }
 
     private async Task<List<PlannedEntry>> BuildPlanAsync(
-        int year,
-        int month,
+        DateOnly first,
+        DateOnly last,
         Dictionary<string, string> taskPathToId,
         HashSet<int> skipWeeks,
         HashSet<int> skipDays,
+        HashSet<DateOnly> excludedDates,
         DayOfWeek weekStart,
         CancellationToken ct)
     {
-        var first = new DateOnly(year, month, 1);
-        var daysInMonth = DateTime.DaysInMonth(year, month);
-
         var result = new List<PlannedEntry>();
 
-        for (var d = 0; d < daysInMonth; d++)
+        for (var date = first; date <= last; date = date.AddDays(1))
         {
-            var date = first.AddDays(d);
-
-            if (skipDays.Contains(date.Day))
+            if (skipDays.Contains(date.Day) || excludedDates.Contains(date))
                 continue;
             
             var wom = GetWeekOfMonth(date, weekStart);
@@ -342,48 +417,26 @@ public sealed class Seeder
         List<Slot> slots,
         CancellationToken ct)
     {
-        var active = await _workItems.GetActiveTasksAsync(date, ct);
         var result = new List<PlannedEntry>();
 
-        if (active.Count == 0)
+        foreach (var slot in slots.OrderBy(s => s.From))
         {
-            foreach (var slot in slots)
+            foreach (var segment in await _workItems.ResolveAsync(date, slot.From, slot.To, ct))
             {
-                var fallback = slot.Item.FallbackTaskId?.Trim();
-                if (string.IsNullOrWhiteSpace(fallback))
+                if (segment.Task is { } story)
                 {
-                    Console.WriteLine($"WARN\t{date:yyyy-MM-dd}\tNo active work items and no FallbackTaskId for {scheduleName} {slot.Item.From}-{slot.Item.To}; leaving it empty.");
+                    result.Add(CreateEntry(date, segment.From, segment.To, story.Task.Id, story.Task.Name, isWorkItemSlot: true));
                     continue;
                 }
 
-                result.Add(CreateEntry(date, slot.From, slot.To, fallback, slot.Item.Note ?? $"Task {fallback}", isWorkItemSlot: true));
-            }
+                var fallback = slot.Item.FallbackTaskId?.Trim();
+                if (string.IsNullOrWhiteSpace(fallback))
+                {
+                    Console.WriteLine($"WARN\t{date:yyyy-MM-dd}\tNo work item and no FallbackTaskId for {scheduleName} {slot.Item.From}-{slot.Item.To}; leaving it empty.");
+                    continue;
+                }
 
-            return result;
-        }
-
-        // Split the total slot time evenly across active stories (in ID order), filling slots chronologically.
-        var ordered = slots.OrderBy(s => s.From).ToList();
-        var totalMinutes = ordered.Sum(s => (int)(s.To - s.From).TotalMinutes);
-        var slotIndex = 0;
-        var cursor = ordered[0].From;
-
-        for (var i = 0; i < active.Count; i++)
-        {
-            var remaining = totalMinutes / active.Count + (i < totalMinutes % active.Count ? 1 : 0);
-
-            while (remaining > 0)
-            {
-                var slot = ordered[slotIndex];
-                var take = Math.Min(remaining, (int)(slot.To - cursor).TotalMinutes);
-                var end = cursor + TimeSpan.FromMinutes(take);
-
-                result.Add(CreateEntry(date, cursor, end, active[i].Task.Id, active[i].Task.Name, isWorkItemSlot: true));
-
-                remaining -= take;
-                cursor = end;
-                if (cursor == slot.To && ++slotIndex < ordered.Count)
-                    cursor = ordered[slotIndex].From;
+                result.Add(CreateEntry(date, segment.From, segment.To, fallback, slot.Item.Note ?? $"Task {fallback}", isWorkItemSlot: true));
             }
         }
 
